@@ -65,6 +65,7 @@ const (
 	idMenuOpen      = 1001
 	idMenuExit      = 1002
 	idMenuAuto      = 1003
+	mfGrayed        = 0x0001
 	mfSeparator     = 0x0800
 	mfChecked       = 0x0008
 	mfString        = 0x00000000
@@ -78,25 +79,7 @@ const (
 )
 
 // 灯光模式的 UI 下标：0=恒亮 1=呼吸 2=渐变（对应 config.lightModes 的 3/2/1）
-const (
-	lightSteady   = 0
-	lightGradient = 2
-)
-
-// 配色（COLORREF 是 0x00BBGGRR，和 CSS 的 #RRGGBB 反着来）
-const (
-	colBg     uint32 = 0x001c1614 // #14161c
-	colPanel  uint32 = 0x00100c0a // #0a0c10
-	colCard   uint32 = 0x0028201e // #1e2028
-	colCardHi uint32 = 0x002f2623 // #23262f
-	colLine   uint32 = 0x00332a26 // #262a33
-	colText   uint32 = 0x00f3ece9 // #e9ecf3
-	colMuted  uint32 = 0x00a2918b // #8b91a2
-	colAccent uint32 = 0x00ed6f2f // #2f6fed
-	colDanger uint32 = 0x005d5dff // #ff5d5d
-	colOk     uint32 = 0x009fd338 // #38d39f
-	colWhite  uint32 = 0x00ffffff
-)
+const lightSteady = 0
 
 // ---------- Win32 结构 ----------
 
@@ -195,6 +178,7 @@ var (
 	pSetTextColor           = modGdi32.NewProc("SetTextColor")
 	pSetBkMode              = modGdi32.NewProc("SetBkMode")
 
+	pCopyMemory            = modKernelGui.NewProc("RtlMoveMemory")
 	pGetModuleHandleW      = modKernelGui.NewProc("GetModuleHandleW")
 	pGetConsoleWindow      = modKernelGui.NewProc("GetConsoleWindow")
 	pGetConsoleProcessList = modKernelGui.NewProc("GetConsoleProcessList")
@@ -208,6 +192,7 @@ type hotRegion struct {
 }
 
 type guiApp struct {
+	standalone bool // simulations and explicit device/config sessions
 	ctl        *Controller
 	device     string
 	hwnd       uintptr
@@ -227,11 +212,22 @@ type guiApp struct {
 	fBig   uintptr
 	fMono  uintptr
 
-	hits     []hotRegion
-	hoverID  string
-	dragging bool
-	bright   int // 0 = 用设备里的值，1..9 = 拖动中的预览
-	cpu      int // CPU 占用率（0..100）
+	curvePage, draftLoaded, descending, showRaw bool
+	beforeReset                                 *FanCurve
+	wheelField                                  string
+	wheelRemainder                              int
+	draft                                       FanCurve
+	notice, activeCell, typing, dragField       string
+	noticeUntil                                 time.Time
+	failed                                      bool
+	viewWidth, viewLeft, viewTop                int32
+	fTab, fRead                                 uintptr
+	hits                                        []hotRegion
+	hoverID                                     string
+	startOnLogin                                bool
+	startErr                                    error
+	dragging                                    bool
+	bright                                      int // 0 = 用设备里的值，1..9 = 拖动中的预览
 
 	trayAdded  bool
 	trayIcon   uintptr
@@ -241,18 +237,23 @@ type guiApp struct {
 }
 
 // runGUI 建窗口并跑消息循环，直到窗口关闭。
-func runGUI(ctl *Controller, device string, startHidden bool) {
+func runGUI(ctl *Controller, device string, startHidden, standalone bool) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
 	pSetProcessDPIAware.Call()
 
-	g := &guiApp{ctl: ctl, device: device, scale: 1}
+	g := &guiApp{ctl: ctl, device: device, scale: 1, standalone: standalone}
+	g.refreshAutostart()
 	g.hinst, _, _ = pGetModuleHandleW.Call(0)
 	g.cursor, _, _ = pLoadCursorW.Call(0, idcArrow)
 	g.wndProcPtr = syscall.NewCallback(g.wndProc)
 
-	className, _ := syscall.UTF16PtrFromString("FanF9CtlNativeUI")
+	class := controllerWindowClass
+	if standalone {
+		class += "Standalone"
+	}
+	className, _ := syscall.UTF16PtrFromString(class)
 	g.hIconBig = loadIcon(32)
 	g.hIconSmall = loadIcon(16)
 	wc := wndClassEx{
@@ -383,11 +384,13 @@ func (g *guiApp) mkFont(size int32, weight int, face string) uintptr {
 }
 
 func (g *guiApp) createFonts() {
-	g.fTitle = g.mkFont(19, 600, "Microsoft YaHei UI")
+	g.fTitle = g.mkFont(21, 600, "Microsoft YaHei UI")
 	g.fBody = g.mkFont(14, 400, "Microsoft YaHei UI")
-	g.fSmall = g.mkFont(12, 400, "Microsoft YaHei UI")
-	g.fBig = g.mkFont(52, 700, "Microsoft YaHei UI")
-	g.fMono = g.mkFont(12, 400, "Consolas")
+	g.fSmall = g.mkFont(13, 400, "Microsoft YaHei UI")
+	g.fBig = g.mkFont(52, 600, "Segoe UI")
+	g.fMono = g.mkFont(14, 400, "Consolas")
+	g.fTab = g.mkFont(15, 600, "Microsoft YaHei UI")
+	g.fRead = g.mkFont(30, 600, "Segoe UI")
 }
 
 // ---------- 绘制原语 ----------
@@ -418,6 +421,10 @@ func (g *guiApp) text(hdc uintptr, s string, r winRect, font uintptr, color uint
 
 func (g *guiApp) wndProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 	switch msg {
+	case 0x0006: // WM_ACTIVATE
+		if wparam&0xffff != 0 {
+			g.refreshAutostart()
+		}
 	case wmEraseBkgnd:
 		return 1
 	case wmPaint:
@@ -425,17 +432,38 @@ func (g *guiApp) wndProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 		return 0
 	case wmSize:
 		g.dropBuffer()
+	case 0x0024: // WM_GETMINMAXINFO
+		if lparam != 0 {
+			// MINMAXINFO.ptMinTrackSize follows the first three POINTs.
+			minimum := winPoint{g.s(886), g.s(641)}
+			pCopyMemory.Call(lparam+3*unsafe.Sizeof(minimum), uintptr(unsafe.Pointer(&minimum)), unsafe.Sizeof(minimum))
+			return 0
+		}
+	case 0x0100: // WM_KEYDOWN
+		if g.curveKey(wparam) {
+			pInvalidateRect.Call(hwnd, 0, 0)
+			return 0
+		}
+	case 0x020a: // WM_MOUSEWHEEL
+		g.wheelCell(wparam, lparam)
+		pInvalidateRect.Call(hwnd, 0, 0)
+		return 0
+	case 0x0215: // WM_CAPTURECHANGED
+		g.dragField = ""
+		g.dragging = false
+		g.bright = 0
+		return 0
 	case wmTimer:
-		if v := cpuLoad(); v > 0 || g.cpu == 0 {
-			g.cpu = v
+		if shown, _, _ := pIsWindowVisible.Call(hwnd); shown == 0 {
+			return 0
 		}
 		pInvalidateRect.Call(hwnd, 0, 0)
 		return 0
 	case wmLButtonDown:
-		g.onDown(int32(lparam&0xffff), int32((lparam>>16)&0xffff))
+		g.onDown(int32(int16(lparam)), int32(int16(lparam>>16)))
 		return 0
 	case wmMouseMove:
-		g.onMove(int32(lparam&0xffff), int32((lparam>>16)&0xffff))
+		g.onMove(int32(int16(lparam)), int32(int16(lparam>>16)))
 		return 0
 	case wmLButtonUp:
 		g.onUp()
@@ -467,6 +495,12 @@ func (g *guiApp) wndProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 		}
 		return 0
 	case wmDestroy:
+		g.dropBuffer()
+		for _, font := range []uintptr{g.fTitle, g.fBody, g.fSmall, g.fBig, g.fMono, g.fRead, g.fTab} {
+			if font != 0 {
+				pDeleteObject.Call(font)
+			}
+		}
 		g.removeTray()
 		pPostQuitMessage.Call(0)
 		return 0
@@ -476,13 +510,13 @@ func (g *guiApp) wndProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 }
 
 func (g *guiApp) dropBuffer() {
-	if g.memBmp != 0 {
-		pDeleteObject.Call(g.memBmp)
-		g.memBmp = 0
-	}
 	if g.memDC != 0 {
 		pDeleteDC.Call(g.memDC)
 		g.memDC = 0
+	}
+	if g.memBmp != 0 {
+		pDeleteObject.Call(g.memBmp)
+		g.memBmp = 0
 	}
 	g.bufW, g.bufH = 0, 0
 }
@@ -516,248 +550,7 @@ func (g *guiApp) onPaint(hwnd uintptr) {
 
 // ---------- 布局与绘制 ----------
 
-func (g *guiApp) button(hdc uintptr, id, label string, r winRect, active bool) {
-	bg := colCard
-	fg := colText
-	switch {
-	case active:
-		bg, fg = colAccent, colWhite
-	case g.hoverID == id:
-		bg = colCardHi
-	}
-	g.fill(hdc, r, bg)
-	g.text(hdc, label, r, g.fBody, fg, dtCenter|dtVCenter|dtSingleLine)
-	g.hits = append(g.hits, hotRegion{r, id})
-}
-
-func (g *guiApp) card(hdc uintptr, r winRect) {
-	g.fill(hdc, r, colCard)
-}
-
-func (g *guiApp) paintAll(hdc uintptr, w, h int32) {
-	snap := g.ctl.Snapshot()
-	g.hits = g.hits[:0]
-
-	g.fill(hdc, winRect{0, 0, w, h}, colBg)
-
-	padX := int32(float64(w) * 0.026)
-	padY := int32(float64(h) * 0.034)
-	headerH := int32(float64(h) * 0.105)
-
-	// 标题
-	g.text(hdc, "风刃F9 控制台", winRect{padX, 0, w * 45 / 100, headerH},
-		g.fTitle, colText, dtVCenter|dtSingleLine)
-
-	// 状态 + 连接按钮
-	status, sc := "未连接", colMuted
-	if snap.Connected {
-		status, sc = "已连接", colOk
-	}
-	if snap.Simulated {
-		status, sc = "模拟模式", colAccent
-	}
-	if snap.LastError != "" {
-		// 没连上时后台每 5 秒自动重试，标出来免得以为程序卡住了
-		status, sc = "连接失败 · 重试中", colDanger
-	}
-	connLabel := "连 接"
-	if snap.Connected {
-		connLabel = "断 开"
-	}
-	connW := int32(float64(w) * 0.11)
-	connR := winRect{w - padX - connW, headerH / 4, w - padX, headerH * 3 / 4}
-	g.button(hdc, "conn", connLabel, connR, snap.Connected)
-	g.text(hdc, "● "+status, winRect{w - padX - connW - int32(float64(w)*0.26), 0, w - padX - connW - padX, headerH},
-		g.fBody, sc, dtVCenter|dtSingleLine|dtRight)
-
-	contentTop := headerH + padY
-	contentH := h - contentTop - padY
-	if contentH < g.s(240) {
-		contentH = g.s(240)
-	}
-
-	// 右列：四张卡片 + 底部日志
-	rowH := int32(float64(contentH) * 0.155)
-	gapY := int32(float64(contentH) * 0.018)
-	logTop := contentTop + rowH*4 + gapY*4 + gapY
-	leftW := int32(float64(w) * 0.27)
-	leftCard := winRect{padX, contentTop, padX + leftW, logTop - gapY}
-	g.card(hdc, leftCard)
-
-	g.text(hdc, "风扇转速", winRect{leftCard.Left + g.s(18), leftCard.Top + g.s(14), leftCard.Right, leftCard.Top + g.s(40)},
-		g.fSmall, colMuted, dtSingleLine)
-
-	rpm := "--"
-	if snap.Connected && snap.RPM > 0 {
-		rpm = fmt.Sprintf("%d", snap.RPM)
-	}
-	rpmRect := winRect{leftCard.Left + g.s(16), leftCard.Top + int32(float64(leftCard.Bottom-leftCard.Top)*0.22),
-		leftCard.Right - g.s(8), leftCard.Top + int32(float64(leftCard.Bottom-leftCard.Top)*0.55)}
-	g.text(hdc, rpm, rpmRect, g.fBig, colText, dtVCenter|dtSingleLine)
-	g.text(hdc, "RPM", winRect{rpmRect.Left + g.s(2), rpmRect.Bottom - g.s(4), rpmRect.Right, rpmRect.Bottom + g.s(20)},
-		g.fSmall, colMuted, dtSingleLine)
-
-	addr := "未连接设备"
-	if snap.Connected {
-		addr = snap.Link.Address
-	}
-	g.text(hdc, addr, winRect{leftCard.Left + g.s(18), leftCard.Bottom - g.s(44), leftCard.Right - g.s(12), leftCard.Bottom - g.s(14)},
-		g.fMono, colMuted, dtSingleLine|dtEndEllipsis)
-	if snap.LastError != "" {
-		g.text(hdc, snap.LastError, winRect{leftCard.Left + g.s(18), leftCard.Bottom - g.s(78), leftCard.Right - g.s(12), leftCard.Bottom - g.s(48)},
-			g.fSmall, colDanger, dtSingleLine|dtEndEllipsis)
-	}
-
-	rx := padX + leftW + padX
-	rw := w - padX - rx
-	if rw < g.s(200) {
-		rw = g.s(200)
-	}
-
-	// 散热模式
-	c1 := winRect{rx, contentTop, rx + rw, contentTop + rowH}
-	g.card(hdc, c1)
-	g.text(hdc, "散热模式", winRect{c1.Left + g.s(16), c1.Top + g.s(8), c1.Left + g.s(140), c1.Top + g.s(32)},
-		g.fSmall, colMuted, dtSingleLine)
-	{
-		speeds := []string{"安静", "平衡", "野兽", "超能"}
-		info := fmt.Sprintf("CPU %d%%", g.cpu)
-		if snap.Settings.FanAI {
-			idx := snap.Settings.Speed
-			if idx < 0 || idx >= len(speeds) {
-				idx = 0
-			}
-			info = fmt.Sprintf("自动 · %s · CPU %d%%", speeds[idx], g.cpu)
-		}
-		g.text(hdc, info, winRect{c1.Left + g.s(140), c1.Top + g.s(8), c1.Right - g.s(16), c1.Top + g.s(32)},
-			g.fSmall, colMuted, dtRight|dtSingleLine)
-	}
-	gap := g.s(8)
-	bw := (rw - g.s(32) - gap*4) / 5
-	by := c1.Top + int32(float64(rowH)*0.42)
-	bh := int32(float64(rowH) * 0.36)
-	bx := c1.Left + g.s(16)
-	for i, name := range []string{"安静", "平衡", "野兽", "超能"} {
-		g.button(hdc, fmt.Sprintf("speed%d", i), name,
-			winRect{bx, by, bx + bw, by + bh}, !snap.Settings.FanAI && snap.Settings.Speed == i)
-		bx += bw + gap
-	}
-	g.button(hdc, "ai", "自动", winRect{bx, by, bx + bw, by + bh}, snap.Settings.FanAI)
-
-	// 灯光模式
-	y2 := c1.Bottom + gapY
-	c2 := winRect{rx, y2, rx + rw, y2 + rowH}
-	g.card(hdc, c2)
-	g.text(hdc, "灯光模式", winRect{c2.Left + g.s(16), c2.Top + g.s(8), c2.Right, c2.Top + g.s(32)},
-		g.fSmall, colMuted, dtSingleLine)
-	lbw := (rw - g.s(32) - gap*2) / 3
-	lbx := c2.Left + g.s(16)
-	lby := c2.Top + int32(float64(rowH)*0.42)
-	for i, name := range []string{"恒亮", "呼吸", "渐变"} {
-		g.button(hdc, fmt.Sprintf("light%d", i), name,
-			winRect{lbx, lby, lbx + lbw, lby + bh}, snap.Settings.LightMode == i)
-		lbx += lbw + gap
-	}
-
-	// 亮度
-	y3 := c2.Bottom + gapY
-	c3 := winRect{rx, y3, rx + rw, y3 + rowH}
-	g.card(hdc, c3)
-	g.text(hdc, "亮度", winRect{c3.Left + g.s(16), c3.Top + g.s(8), c3.Right, c3.Top + g.s(32)},
-		g.fSmall, colMuted, dtSingleLine)
-	bright := snap.Settings.Brightness
-	if g.bright > 0 {
-		bright = g.bright
-	}
-	trackL := c3.Left + g.s(16)
-	trackR := c3.Right - g.s(70)
-	trackY := c3.Top + int32(float64(rowH)*0.62)
-	g.fill(hdc, winRect{trackL, trackY, trackR, trackY + g.s(6)}, colLine)
-	frac := float64(bright-1) / 8
-	knobX := trackL + int32(frac*float64(trackR-trackL))
-	g.fill(hdc, winRect{knobX - g.s(3), trackY - g.s(7), knobX + g.s(3), trackY + g.s(13)}, colAccent)
-	g.text(hdc, fmt.Sprintf("%d", bright), winRect{trackR + g.s(6), trackY - g.s(16), c3.Right - g.s(12), trackY + g.s(20)},
-		g.fBody, colText, dtCenter|dtSingleLine)
-	g.hits = append(g.hits, hotRegion{winRect{trackL, trackY - g.s(16), trackR, trackY + g.s(18)}, "bright"})
-
-	// 颜色
-	y4 := c3.Bottom + gapY
-	c4 := winRect{rx, y4, rx + rw, y4 + rowH}
-	g.card(hdc, c4)
-	g.text(hdc, "颜色", winRect{c4.Left + g.s(16), c4.Top + g.s(8), c4.Right, c4.Top + g.s(32)},
-		g.fSmall, colMuted, dtSingleLine)
-	// 渐变模式下设备自己轮换颜色，选色没有意义，直接显示说明
-	palette := []uint32{
-		0x00ffffff, 0x004444ff, 0x0044ff44, 0x00ff8844,
-		0x00ffff00, 0x00ff44ff, 0x0044ffff, 0x000088ff,
-	}
-	// 只有恒亮需要选颜色：呼吸和渐变的配色由风扇自己变化（官方 App 也调不了）
-	if snap.Settings.LightMode != lightSteady {
-		hint := "呼吸模式的配色由风扇自行变化，无需选择"
-		if snap.Settings.LightMode == lightGradient {
-			hint = "渐变模式由风扇自动轮换颜色，无需选择"
-		}
-		g.text(hdc, hint,
-			winRect{c4.Left + g.s(16), c4.Top + int32(float64(rowH)*0.50), c4.Right - g.s(16), c4.Top + int32(float64(rowH)*0.80)},
-			g.fBody, colMuted, dtSingleLine)
-		palette = nil
-	}
-	sw := int32(float64(rowH) * 0.42)
-	if sw > g.s(40) {
-		sw = g.s(40)
-	}
-	sx := c4.Left + g.s(16)
-	sy := c4.Top + int32(float64(rowH)*0.50)
-	for i, col := range palette {
-		r := winRect{sx, sy, sx + sw, sy + sw}
-		g.fill(hdc, r, col)
-		if i == snap.Settings.ColorSel {
-			g.fill(hdc, winRect{r.Left - g.s(2), r.Top - g.s(2), r.Right + g.s(2), r.Top}, colAccent)
-			g.fill(hdc, winRect{r.Left - g.s(2), r.Bottom, r.Right + g.s(2), r.Bottom + g.s(2)}, colAccent)
-			g.fill(hdc, winRect{r.Left - g.s(2), r.Top, r.Left, r.Bottom}, colAccent)
-			g.fill(hdc, winRect{r.Right, r.Top, r.Right + g.s(2), r.Bottom}, colAccent)
-		}
-		g.hits = append(g.hits, hotRegion{r, fmt.Sprintf("color%d", i)})
-		sx += sw + g.s(10)
-	}
-
-	// 日志
-	logR := winRect{padX, logTop, w - padX, h - padY}
-	if logR.Bottom > logR.Top+g.s(40) {
-		g.card(hdc, logR)
-		g.text(hdc, "通信日志", winRect{logR.Left + g.s(16), logR.Top + g.s(6), logR.Right, logR.Top + g.s(28)},
-			g.fSmall, colMuted, dtSingleLine)
-		lineH := g.s(17)
-		y := logR.Top + g.s(32)
-		maxLines := int((logR.Bottom - y - g.s(6)) / lineH)
-		logs := snap.Logs
-		if len(logs) > maxLines {
-			logs = logs[len(logs)-maxLines:]
-		}
-		for _, e := range logs {
-			c := colMuted
-			switch e.Dir {
-			case "RX":
-				c = colOk
-			case "ERR":
-				c = colDanger
-			}
-			g.text(hdc, e.T, winRect{logR.Left + g.s(16), y, logR.Left + g.s(104), y + lineH},
-				g.fMono, colMuted, dtSingleLine)
-			g.text(hdc, e.Dir, winRect{logR.Left + g.s(108), y, logR.Left + g.s(146), y + lineH},
-				g.fMono, c, dtSingleLine)
-			g.text(hdc, e.Data, winRect{logR.Left + g.s(150), y, logR.Right - g.s(12), y + lineH},
-				g.fMono, colText, dtSingleLine|dtEndEllipsis)
-			y += lineH
-		}
-		if len(logs) == 0 {
-			g.text(hdc, "（暂无报文）", winRect{logR.Left + g.s(16), y, logR.Right, y + lineH},
-				g.fMono, colMuted, dtSingleLine)
-		}
-	}
-}
-
-// ---------- 交互 ----------
+// Hit regions are emitted by paintAll in panel_windows.go.
 
 func (g *guiApp) hitAt(x, y int32) string {
 	for i := len(g.hits) - 1; i >= 0; i-- {
@@ -770,6 +563,11 @@ func (g *guiApp) hitAt(x, y int32) string {
 }
 
 func (g *guiApp) onMove(x, y int32) {
+	if g.dragField != "" {
+		g.dragPoint(x)
+		pInvalidateRect.Call(g.hwnd, 0, 0)
+		return
+	}
 	id := g.hitAt(x, y)
 	if id != g.hoverID {
 		g.hoverID = id
@@ -782,9 +580,18 @@ func (g *guiApp) onMove(x, y int32) {
 
 func (g *guiApp) onDown(x, y int32) {
 	id := g.hitAt(x, y)
+	if id == "autostart" {
+		g.toggleAutostart()
+		return
+	}
+	if g.editorClick(id) {
+		pInvalidateRect.Call(g.hwnd, 0, 0)
+		return
+	}
 	switch {
 	case strings.HasPrefix(id, "bright"):
 		g.dragging = true
+		grabMouse.Call(g.hwnd)
 		g.setBrightFromX(x)
 	case id == "conn":
 		snap := g.ctl.Snapshot()
@@ -800,13 +607,15 @@ func (g *guiApp) onDown(x, y int32) {
 			s.Speed = idx
 		})
 	case id == "ai":
-		g.update(func(s *Settings) { s.FanAI = !s.FanAI })
+		if !g.ctl.Snapshot().Settings.FanAI {
+			g.update(func(s *Settings) { s.FanAI = true })
+		}
 	case strings.HasPrefix(id, "light"):
 		idx := int(id[len("light")] - '0')
 		g.update(func(s *Settings) { s.LightMode = idx })
 	case strings.HasPrefix(id, "color"):
 		idx := int(id[len("color")] - '0')
-		pal := []string{"#ffffff", "#ff4444", "#44ff44", "#4488ff", "#00ffff", "#ff44ff", "#ffff44", "#ff8800"}
+		pal := lightPalette
 		g.update(func(s *Settings) {
 			s.Colors = []string{pal[idx]}
 			s.ColorSel = 0
@@ -816,7 +625,13 @@ func (g *guiApp) onDown(x, y int32) {
 }
 
 func (g *guiApp) onUp() {
+	if g.dragField != "" {
+		g.dragField = ""
+		freeMouse.Call()
+		return
+	}
 	if g.dragging {
+		defer freeMouse.Call()
 		g.dragging = false
 		v := g.bright
 		g.bright = 0
@@ -849,15 +664,10 @@ func (g *guiApp) setBrightFromX(x int32) {
 	}
 }
 
-// update 改一份设置副本并下发。
+// 等待上一次操作完成后再合并修改，使用最新的设备档位和控制模式。
 func (g *guiApp) update(mut func(*Settings)) {
-	s := g.ctl.Snapshot().Settings
-	mut(&s)
-	go func() { _ = g.ctl.Apply(s) }()
+	go func() { _ = g.ctl.editSettings(mut) }()
 }
-
-// 保证 time 包被用上（定时器逻辑未来可能用到）
-var _ = time.Second
 
 // ---------- 系统托盘 ----------
 
@@ -949,13 +759,17 @@ func (g *guiApp) showMenu() {
 	}
 	defer pDestroyMenu.Call(hmenu)
 	open, _ := syscall.UTF16PtrFromString("打开")
-	auto, _ := syscall.UTF16PtrFromString("开机启动")
+	auto, _ := syscall.UTF16PtrFromString("开机自启")
 	exit, _ := syscall.UTF16PtrFromString("退出")
 	pAppendMenuW.Call(hmenu, mfString, idMenuOpen, uintptr(unsafe.Pointer(open)))
 	pAppendMenuW.Call(hmenu, mfSeparator, 0, 0)
+	g.refreshAutostart()
 	autoFlags := uintptr(mfString)
-	if autostartEnabled() {
+	if g.startOnLogin {
 		autoFlags |= mfChecked
+	}
+	if g.standalone {
+		autoFlags |= mfGrayed
 	}
 	pAppendMenuW.Call(hmenu, autoFlags, idMenuAuto, uintptr(unsafe.Pointer(auto)))
 	pAppendMenuW.Call(hmenu, mfSeparator, 0, 0)
@@ -973,14 +787,7 @@ func (g *guiApp) showMenu() {
 	case idMenuOpen:
 		g.showFromTray()
 	case idMenuAuto:
-		on := !autostartEnabled()
-		if err := setAutostart(on); err != nil {
-			msg := "设置开机启动失败：" + err.Error() + "\n\n（需要普通权限；如果程序放在受保护目录，可能被拦）"
-			uiLog("开机启动设置失败: %v", err)
-			showFatal(msg)
-		} else {
-			uiLog("开机启动 -> %v", on)
-		}
+		g.toggleAutostart()
 	case idMenuExit:
 		g.removeTray()
 		pDestroyWindow.Call(g.hwnd)

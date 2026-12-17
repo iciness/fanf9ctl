@@ -2,6 +2,6 @@
 
 package main
 
-func autostartEnabled() bool { return false }
+func readAutostart() (bool, error) { return false, nil }
 
 func setAutostart(on bool) error { return nil }

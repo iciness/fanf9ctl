@@ -21,6 +21,9 @@ type Config struct {
 	PollMS    int `json:"pollMs"`
 	ReapplyMS int `json:"reapplyMs"`
 
+	// 自动模式可选读取已运行的 MSI Afterburner 的温度，缺少 CPU 温度时用占用率。
+	UseAfterburner bool `json:"useAfterburner"`
+
 	// UI 索引 -> 线上字节值。默认 0,1,2,3。
 	// 灯光模式：3=恒亮，2=呼吸，1=渐变，0=关（第 4 个未验证，默认给 0 表示不用）
 	LightModes []int `json:"lightModes"` // 恒亮/呼吸/渐变/（预留）

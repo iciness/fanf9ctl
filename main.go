@@ -75,6 +75,12 @@ func main() {
 		return
 	}
 
+	// Only the default controller can be launched by the login entry.
+	// Explicit device/config sessions remain independent.
+	standalone := *sim || *cfgPath != "" || *device != ""
+	if !standalone && alreadyRunning(*trayOnly) {
+		return
+	}
 	cfgFile := *cfgPath
 	if cfgFile == "" {
 		cfgFile = filepath.Join(exeDir(), "config.json")
@@ -95,13 +101,17 @@ func main() {
 
 	startCPUMonitor()
 
-	stateFile := filepath.Join(exeDir(), "state.json")
+	dir := filepath.Dir(cfgFile)
+	stateFile := filepath.Join(dir, "state.json")
+	if *sim {
+		stateFile = filepath.Join(dir, "simulation.json")
+	}
 	initial, restored := LoadSettings(stateFile)
 	if restored {
 		log.Printf("恢复上次设置: 自动=%v 档位=%d 灯效=%d 亮度=%d",
 			initial.FanAI, initial.Speed, initial.LightMode, initial.Brightness)
 	}
-	ctl := NewController(cfg, *sim, initial, restored)
+	ctl := NewController(cfg, *sim, initial, restored, dir)
 	ctl.SetStatePath(stateFile)
 
 	// 自动连接（失败不退出，界面上可手动重试）
@@ -113,7 +123,7 @@ func main() {
 	}()
 
 	// 编译成 GUI 子系统，双击不会有黑框；-debug 时上面已经挂好控制台
-	runGUI(ctl, *device, *trayOnly)
+	runGUI(ctl, *device, *trayOnly, standalone)
 	os.Exit(0)
 }
 
