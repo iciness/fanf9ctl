@@ -4,6 +4,7 @@
   "notifyCharUUID": "",
   "pollMs": 3000,
   "reapplyMs": 6000,
+  "useAfterburner": false,
   "lightModes": [
     3,
     2,

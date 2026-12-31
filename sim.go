@@ -4,6 +4,7 @@ package main
 // 行为照着实测日志来：状态回 8 字节、设置帧原样回显、握手回 AA 55。
 
 import (
+	"fmt"
 	"sync"
 	"time"
 )
@@ -15,7 +16,7 @@ type simLink struct {
 	once   sync.Once
 	rpm    int
 	speed  byte
-	aiMode bool
+	config Frame
 	step   int
 }
 
@@ -23,8 +24,10 @@ func newSimLink() *simLink {
 	s := &simLink{
 		inbox:  make(chan []byte, 32),
 		closed: make(chan struct{}),
-		rpm:    1400,
+		rpm:    1975,
 		speed:  1,
+		config: NewFrame(cmdRead, subRead, 0, []byte{
+			0x00, 0x03, 0x01, 0x02, 0x00, 0x00, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00}),
 	}
 	go s.tick()
 	return s
@@ -40,16 +43,8 @@ func (s *simLink) tick() {
 			return
 		case <-t.C:
 			s.mu.Lock()
-			if s.aiMode {
-				// AI 模式在 1100~2300 之间缓慢摆动
-				s.step++
-				base := []int{1400, 1600, 1850, 2100, 1900, 1650}
-				s.rpm = base[s.step%len(base)]
-			} else {
-				s.rpm = []int{900, 1400, 1900, 2300}[int(s.speed)%4]
-				s.rpm += (s.step % 7) * 3
-				s.step++
-			}
+			s.rpm = []int{1375, 1975, 2510, 3000}[int(s.speed)%4] + s.step%7 - 3
+			s.step++
 			s.mu.Unlock()
 		}
 	}
@@ -58,7 +53,7 @@ func (s *simLink) tick() {
 func (s *simLink) Write(b []byte) error {
 	select {
 	case <-s.closed:
-		return nil
+		return fmt.Errorf("模拟链路已断开")
 	default:
 	}
 	if len(b) < 3 || b[0] != frameHdr {
@@ -74,9 +69,9 @@ func (s *simLink) Write(b []byte) error {
 	case cmd == cmdSet && sub == subSet:
 		// 记录档位，便于模拟器给出合理转速
 		s.mu.Lock()
-		if len(b) > 8 {
-			s.aiMode = b[7] == 0
-			s.speed = b[8]
+		if len(b) == frameLen {
+			s.speed = b[5+offSpeed]
+			s.config = NewFrame(cmdRead, subRead, 0, b[5:])
 		}
 		s.mu.Unlock()
 		echo := append([]byte(nil), b...)
@@ -85,8 +80,9 @@ func (s *simLink) Write(b []byte) error {
 			s.push(echo)
 		}()
 	case cmd == cmdRead && sub == subRead:
-		reply := NewFrame(cmdSet, subSet, 0, []byte{
-			0x00, 0x03, 0x01, 0x02, 0x00, 0x00, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00})
+		s.mu.Lock()
+		reply := s.config
+		s.mu.Unlock()
 		go func() {
 			time.Sleep(15 * time.Millisecond)
 			s.push(reply[:])
@@ -110,7 +106,7 @@ func (s *simLink) statusFrame() []byte {
 	f[5] = 0x01
 	f[6] = byte(v)
 	f[7] = byte(v >> 8)
-	return f[:]
+	return f[:8]
 }
 
 func (s *simLink) push(b []byte) {
@@ -138,4 +134,12 @@ func (s *simLink) Describe() LinkInfo {
 			{Service: "sim", UUID: "sim-notify", Props: "notify", Notified: true},
 		},
 	}
+}
+
+// 模拟散热器本地按键，只改变设备读回状态，不触发软件回执。
+func (s *simLink) pressGear(gear byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.speed = gear
+	s.config[5+offSpeed] = gear
 }

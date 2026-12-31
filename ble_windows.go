@@ -748,6 +748,11 @@ func (c *BLEConn) Read(ch *gattCharacteristic) ([]byte, error) {
 
 // Write 发送一帧。
 func (c *BLEConn) Write(b []byte) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.handle == 0 {
+		return errLinkClosed
+	}
 	buf := make([]byte, 4+len(b))
 	*(*uint32)(unsafe.Pointer(&buf[0])) = uint32(len(b))
 	copy(buf[4:], b)
@@ -782,6 +787,8 @@ func (c *BLEConn) Notifications() <-chan []byte { return c.inbox }
 
 // Close 注销事件并关闭句柄。
 func (c *BLEConn) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.once.Do(func() {
 		if c.done != nil {
 			close(c.done)
