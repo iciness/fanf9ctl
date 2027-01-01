@@ -12,6 +12,7 @@ package main
 import (
 	"fmt"
 	"log"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"syscall"
@@ -212,22 +213,24 @@ type guiApp struct {
 	fBig   uintptr
 	fMono  uintptr
 
-	curvePage, draftLoaded, descending, showRaw bool
-	beforeReset                                 *FanCurve
-	wheelField                                  string
-	wheelRemainder                              int
-	draft                                       FanCurve
-	notice, activeCell, typing, dragField       string
-	noticeUntil                                 time.Time
-	failed                                      bool
-	viewWidth, viewLeft, viewTop                int32
-	fTab, fRead                                 uintptr
-	hits                                        []hotRegion
-	hoverID                                     string
-	startOnLogin                                bool
-	startErr                                    error
-	dragging                                    bool
-	bright                                      int // 0 = 用设备里的值，1..9 = 拖动中的预览
+	curvePage, settingsPage, draftLoaded, descending, showRaw bool
+	themePath                                                 string
+	svc                                                       settingsState
+	beforeReset                                               *FanCurve
+	wheelField                                                string
+	wheelRemainder                                            int
+	draft                                                     FanCurve
+	notice, activeCell, typing, dragField                     string
+	noticeUntil                                               time.Time
+	failed                                                    bool
+	viewWidth, viewLeft, viewTop                              int32
+	fTab, fRead                                               uintptr
+	hits                                                      []hotRegion
+	hoverID                                                   string
+	startOnLogin                                              bool
+	startErr                                                  error
+	dragging                                                  bool
+	bright                                                    int // 0 = 用设备里的值，1..9 = 拖动中的预览
 
 	trayAdded  bool
 	trayIcon   uintptr
@@ -244,6 +247,8 @@ func runGUI(ctl *Controller, device string, startHidden, standalone bool) {
 	pSetProcessDPIAware.Call()
 
 	g := &guiApp{ctl: ctl, device: device, scale: 1, standalone: standalone}
+	g.themePath = filepath.Join(ctl.dataDir(), "ui.json")
+	applyTheme(loadThemePreference(g.themePath))
 	g.refreshAutostart()
 	g.hinst, _, _ = pGetModuleHandleW.Call(0)
 	g.cursor, _, _ = pLoadCursorW.Call(0, idcArrow)
@@ -424,6 +429,9 @@ func (g *guiApp) wndProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 	case 0x0006: // WM_ACTIVATE
 		if wparam&0xffff != 0 {
 			g.refreshAutostart()
+			if g.settingsPage {
+				g.startTempServiceRefresh()
+			}
 		}
 	case wmEraseBkgnd:
 		return 1
@@ -600,6 +608,22 @@ func (g *guiApp) onDown(x, y int32) {
 		} else {
 			go func() { _ = g.ctl.Connect(g.device) }()
 		}
+	case id == "cputemp":
+		go func() {
+			if err := launchTempServiceInstall(); err != nil {
+				uiLog("启动 CPU 温度服务安装失败: %v", err)
+			}
+		}()
+	case id == "svc-install":
+		go g.runTempServiceAction(true)
+	case id == "svc-uninstall":
+		go g.runTempServiceAction(false)
+	case id == "svc-refresh":
+		g.startTempServiceRefresh()
+	case id == "theme-light":
+		g.setTheme("light")
+	case id == "theme-dark":
+		g.setTheme("dark")
 	case strings.HasPrefix(id, "speed"):
 		idx := int(id[len("speed")] - '0')
 		g.update(func(s *Settings) {

@@ -6,6 +6,7 @@ dist/
 # 运行时生成
 state.json
 last-device.txt
+ui.json
 *.log
 
 # Go 构建缓存（如果设到工程内）

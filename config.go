@@ -21,7 +21,8 @@ type Config struct {
 	PollMS    int `json:"pollMs"`
 	ReapplyMS int `json:"reapplyMs"`
 
-	// 自动模式可选读取已运行的 MSI Afterburner 的温度，缺少 CPU 温度时用占用率。
+	// 温度控制初始开关（历史字段名沿用 useAfterburner）；新配置默认开启。
+	// 已有 curve.json 的 enabled 或这里显式保存的 false 仍优先。
 	UseAfterburner bool `json:"useAfterburner"`
 
 	// UI 索引 -> 线上字节值。默认 0,1,2,3。
@@ -49,6 +50,7 @@ func defaultConfig() *Config {
 		DeviceName:           "F9_BT",
 		PollMS:               3000,
 		ReapplyMS:            6000,
+		UseAfterburner:       defaultTemperatureEnabled,
 		LightModes:           []int{3, 2, 1, 0},
 		Speeds:               []int{0, 1, 2, 3},
 		FanModeAI:            1,

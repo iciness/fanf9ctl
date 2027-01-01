@@ -37,7 +37,7 @@ func DefaultFanCurve() FanCurve {
 		},
 		Gears:        [4]int{0, 1, 2, 3},
 		EmergencyCPU: 90, EmergencyGPU: 82, EmergencySec: 2,
-		Enabled: alwaysUseTemperature,
+		Enabled: defaultTemperatureEnabled || alwaysUseTemperature,
 	}
 }
 
@@ -153,6 +153,13 @@ func (c *Controller) initFanCurve(dir string, enabled bool) {
 		}
 	}
 	c.curve = v
+}
+
+// dataDir 返回配置/状态文件所在目录；主题等界面偏好也保存在这里。
+func (c *Controller) dataDir() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return filepath.Dir(c.curvePath)
 }
 
 func (c *Controller) GetFanCurve() FanCurve {

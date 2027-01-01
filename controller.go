@@ -76,19 +76,23 @@ func defaultSettings() Settings {
 
 // Snapshot 是给前端轮询的完整状态。
 type Snapshot struct {
-	Connected  bool         `json:"connected"`
-	Simulated  bool         `json:"simulated"`
-	Devices    []DeviceInfo `json:"devices"`
-	Link       LinkInfo     `json:"link"`
-	RPM        int          `json:"rpm"`
-	Status     string       `json:"status"`
-	LastError  string       `json:"lastError"`
-	Settings   Settings     `json:"settings"`
-	LastSetHex string       `json:"lastSetHex"`
-	CPU        int          `json:"cpu"`
-	TempLabel  string       `json:"tempLabel,omitempty"`
-	Logs       []LogEntry   `json:"logs"`
-	Config     *Config      `json:"config"`
+	Connected     bool         `json:"connected"`
+	Simulated     bool         `json:"simulated"`
+	Devices       []DeviceInfo `json:"devices"`
+	Link          LinkInfo     `json:"link"`
+	RPM           int          `json:"rpm"`
+	Status        string       `json:"status"`
+	LastError     string       `json:"lastError"`
+	Settings      Settings     `json:"settings"`
+	LastSetHex    string       `json:"lastSetHex"`
+	CPU           int          `json:"cpu"`
+	CPUTemp       int          `json:"cpuTemp"`
+	GPUTemp       int          `json:"gpuTemp"`
+	TempCanEnable bool         `json:"tempCanEnable,omitempty"`
+	CurveEnabled  bool         `json:"curveEnabled"`
+	TempLabel     string       `json:"tempLabel,omitempty"`
+	Logs          []LogEntry   `json:"logs"`
+	Config        *Config      `json:"config"`
 }
 
 // Controller 串起协议、链路和 UI 状态。
@@ -116,6 +120,11 @@ type Controller struct {
 	auto      autoGear
 	curve     FanCurve
 	curvePath string
+
+	// 独立于蓝牙和自动模式的温度显示采样
+	temps         thermalReading
+	tempsAt       time.Time
+	tempCanEnable bool
 
 	// 上次保存的设置，用来避免重复写盘；restored 表示启动时恢复自文件
 	lastSaved Settings
@@ -186,17 +195,21 @@ func (c *Controller) Snapshot() Snapshot {
 		ColorSel:   c.settings.ColorSel,
 	}
 	snap := Snapshot{
-		Connected: c.lk != nil,
-		Simulated: c.sim,
-		Devices:   append([]DeviceInfo(nil), c.devices...),
-		RPM:       c.rpm,
-		Status:    c.status,
-		LastError: c.lastErr,
-		CPU:       cpuLoad(),
-		TempLabel: c.auto.temp.label(),
-		Settings:  s,
-		Logs:      append([]LogEntry(nil), c.logs...),
-		Config:    c.cfg,
+		Connected:     c.lk != nil,
+		Simulated:     c.sim,
+		Devices:       append([]DeviceInfo(nil), c.devices...),
+		RPM:           c.rpm,
+		Status:        c.status,
+		LastError:     c.lastErr,
+		CPU:           cpuLoad(),
+		CPUTemp:       c.temps.CPU,
+		GPUTemp:       c.temps.GPU,
+		TempCanEnable: c.tempCanEnable,
+		CurveEnabled:  c.curve.Enabled,
+		TempLabel:     c.temps.label(),
+		Settings:      s,
+		Logs:          append([]LogEntry(nil), c.logs...),
+		Config:        c.cfg,
 	}
 	if c.lk != nil {
 		snap.Link = c.lk.Describe()
@@ -738,7 +751,7 @@ func (c *Controller) autoStep(lk link) {
 	c.mu.Unlock()
 	var r thermalReading
 	if useTemperature {
-		r.CPU, r.GPU = afterburnerTemperatures()
+		r = c.latestTemperatures(tempMaxAge)
 	}
 	c.applyReadingLocked(lk, r)
 }
@@ -819,9 +832,12 @@ func (c *Controller) editSettings(edit func(*Settings)) error {
 	color := p.ColorSel != prev.ColorSel || !slices.Equal(p.Colors, prev.Colors)
 	light := mode || brightness || color
 	if !light && !prev.FanAI && p.FanAI {
-		read := afterburnerTemperatures
-		if c.sim {
-			read = nil
+		var read func() (int, int)
+		if !c.sim {
+			read = func() (int, int) {
+				r := c.sampleTemperatures()
+				return r.CPU, r.GPU
+			}
 		}
 		return c.resumeAutoLocked(lk, read)
 	}

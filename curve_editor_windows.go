@@ -84,24 +84,15 @@ func (p panel) stepper(id string, x, y, width int) {
 
 func (p panel) drawEditor() {
 	v := p.draft
-	p.box(24, 82, 558, 303, 13, surface)
+	p.card(24, 82, 558, 303, 13)
 	p.label("曲线预览", 43, 91, 161, 123, p.fTab, textMain, 0)
 	p.label("●  CPU", 178, 91, 252, 123, p.fBody, mint, 0)
 	p.label("●  GPU", 254, 91, 329, 123, p.fBody, apricot, 0)
 	p.action("graphUp", "升档", 392, 93, 463, 122, !p.descending)
 	p.action("graphDown", "降档", 469, 93, 540, 122, p.descending)
 	p.drawSteps()
-	p.box(575, 82, 936, 303, 13, surface)
+	p.card(575, 82, 936, 303, 13)
 	p.label("紧急超能", 595, 91, 738, 123, p.fTab, textMain, 0)
-	if alwaysUseTemperature {
-		p.label("高温优先", 773, 91, 916, 123, p.fBody, apricot, dtRight)
-	} else {
-		s := "温控  ·  关"
-		if v.Enabled {
-			s = "温控  ·  开"
-		}
-		p.action("toggleSource", s, 806, 93, 916, 122, v.Enabled)
-	}
 	p.label("任一读数持续达标，直接切到最高档。", 595, 122, 918, 149, p.fBody, soft, 0)
 	for i, name := range []string{"CPU  °C", "GPU  °C", "等待  秒"} {
 		l := 595 + 110*i
@@ -113,7 +104,7 @@ func (p panel) drawEditor() {
 	p.label("CPU ≥ 95°C 或 GPU ≥ 85°C 时立即超能", 595, 236, 920, 264, p.fBody, textMain, 0)
 	p.label("仅自动温控生效。等待设为 0 秒即刻响应。", 595, 263, 920, 289, p.fSmall, soft, 0)
 
-	p.box(24, 318, 936, 570, 13, surface)
+	p.card(24, 318, 936, 570, 13)
 	p.label("温区", 43, 326, 107, 358, p.fBody, soft, 0)
 	p.label("目标档位  /  参考 RPM", 104, 326, 288, 358, p.fSmall, soft, dtCenter)
 	for i, name := range []string{"CPU 升 °C", "GPU 升 °C", "CPU 降 °C", "GPU 降 °C", "升档秒数", "降档秒数"} {
@@ -157,14 +148,25 @@ func (p panel) drawEditor() {
 			fg = dangerText
 		}
 	}
-	p.label(msg, 25, 582, 560, 644, p.fBody, fg, 0)
-	p.action("factory", "恢复默认", 565, 592, 676, 634, false)
+	p.label(msg, 25, 582, 546, 644, p.fBody, fg, 0)
+	// 温控是整条曲线的开关，与紧急超能参数无关，放在底部操作栏单独操作。
+	if alwaysUseTemperature {
+		p.label("温控 · 开", 554, 592, 654, 634, p.fBody, apricot, dtCenter)
+	} else {
+		s := "温控 · 关"
+		if v.Enabled {
+			s = "温控 · 开"
+		}
+		p.chip("toggleSource", s, 554, 592, 654, 634, v.Enabled)
+	}
+	p.box(662, 600, 663, 626, 0, rule)
+	p.action("factory", "恢复默认", 670, 592, 754, 634, false)
 	discard := "撤销修改"
 	if p.canUndoReset() {
 		discard = "撤销重置"
 	}
-	p.action("discard", discard, 686, 592, 797, 634, false)
-	p.action("apply", "应用曲线", 807, 592, 936, 634, true)
+	p.action("discard", discard, 762, 592, 846, 634, false)
+	p.action("apply", "应用曲线", 854, 592, 936, 634, true)
 }
 
 const chartL, chartR = 98, 526
@@ -297,12 +299,18 @@ func (g *guiApp) editorClick(id string) bool {
 	switch id {
 	case "home":
 		g.curvePage = false
+		g.settingsPage = false
 	case "curve":
 		if !g.draftLoaded {
 			g.draft = g.ctl.GetFanCurve()
 			g.draftLoaded = true
 		}
 		g.curvePage = true
+		g.settingsPage = false
+	case "settings":
+		g.curvePage = false
+		g.settingsPage = true
+		g.startTempServiceRefresh()
 	case "raw":
 		g.showRaw = !g.showRaw
 	case "graphUp", "graphDown":
@@ -310,7 +318,11 @@ func (g *guiApp) editorClick(id string) bool {
 	case "toggleSource":
 		if !alwaysUseTemperature {
 			g.draft.Enabled = !g.draft.Enabled
-			g.notice = ""
+			if g.draft.Enabled {
+				g.feedback("温控已开启，点击「应用曲线」后生效", false)
+			} else {
+				g.feedback("温控已关闭，点击「应用曲线」后改为使用 CPU 负载", false)
+			}
 		}
 	case "discard", "factory", "apply":
 		old := g.ctl.GetFanCurve()

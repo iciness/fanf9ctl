@@ -255,7 +255,7 @@ func TestFanCurveGPUAndSensorRecovery(t *testing.T) {
 func TestFanCurvePersistence(t *testing.T) {
 	dir := t.TempDir()
 	c := &Controller{settings: Settings{Speed: 2, FanAI: false}}
-	c.initFanCurve(dir, false)
+	c.initFanCurve(dir, true)
 	v := c.GetFanCurve()
 	if v != DefaultFanCurve() {
 		t.Fatalf("unexpected defaults: %+v", v)
@@ -279,7 +279,7 @@ func TestFanCurvePersistence(t *testing.T) {
 		t.Fatal("invalid settings changed the active curve")
 	}
 	sim := &Controller{sim: true}
-	sim.initFanCurve(dir, false)
+	sim.initFanCurve(dir, true)
 	if sim.GetFanCurve() != DefaultFanCurve() {
 		t.Fatal("simulation used the real curve")
 	}
@@ -328,5 +328,43 @@ func TestFanCurveMalformedFile(t *testing.T) {
 		if c.GetFanCurve() != defaults || len(c.logs) != 1 {
 			t.Errorf("malformed curve must fall back with warning: %s", text)
 		}
+	}
+}
+
+func TestTemperatureControlDefaults(t *testing.T) {
+	cfg, err := LoadConfig(filepath.Join(t.TempDir(), "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.UseAfterburner {
+		t.Fatal("new config must enable temperature control")
+	}
+	if !DefaultFanCurve().Enabled {
+		t.Fatal("default fan curve must enable temperature control")
+	}
+	c := &Controller{}
+	c.initFanCurve(t.TempDir(), cfg.UseAfterburner)
+	if !c.GetFanCurve().Enabled {
+		t.Fatal("new controller must start with temperature control on")
+	}
+	// 没有曲线文件时，历史配置中显式保存的关闭仍然生效。
+	off := &Controller{}
+	off.initFanCurve(t.TempDir(), false)
+	if off.GetFanCurve().Enabled {
+		t.Fatal("explicit legacy disabled setting must be honored")
+	}
+	// 已经保存到 curve.json 的开关优先于初始默认值。
+	dir := t.TempDir()
+	saved := &Controller{}
+	saved.initFanCurve(dir, true)
+	v := saved.GetFanCurve()
+	v.Enabled = false
+	if err := saved.SetFanCurve(v); err != nil {
+		t.Fatal(err)
+	}
+	reloaded := &Controller{}
+	reloaded.initFanCurve(dir, true)
+	if reloaded.GetFanCurve().Enabled {
+		t.Fatal("saved disabled switch must survive reload")
 	}
 }

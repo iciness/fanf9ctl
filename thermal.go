@@ -10,15 +10,22 @@ type thermalReading struct {
 }
 
 func (r thermalReading) label() string {
-	if r.CPU == 0 {
+	switch {
+	case r.CPU == 0 && r.GPU == 0:
 		return ""
-	}
-	if r.GPU == 0 {
+	case r.CPU == 0:
+		return fmt.Sprintf("GPU %d°C", r.GPU)
+	case r.GPU == 0:
 		return fmt.Sprintf("CPU %d°C", r.CPU)
+	default:
+		return fmt.Sprintf("CPU %d°C  GPU %d°C", r.CPU, r.GPU)
 	}
-	return fmt.Sprintf("CPU %d°C  GPU %d°C", r.CPU, r.GPU)
 }
 
+// defaultTemperatureEnabled 是新建配置和新曲线的温控开关默认值；用户保存过的开关仍优先。
+const defaultTemperatureEnabled = true
+
+// alwaysUseTemperature 可在编译期强制始终使用温度曲线（目前为关闭）。
 const alwaysUseTemperature = false
 
 type thermalPolicy struct {
@@ -29,18 +36,18 @@ func (p *thermalPolicy) next(cur int, r thermalReading, now time.Time) int {
 	return p.nextCurve(cur, r.CPU, r.GPU, 0, now, DefaultFanCurve())
 }
 
+// TemperatureLabel 汇总当前显示用温度；温度不再依赖连接或自动模式。
 func (c *Controller) TemperatureLabel() string {
 	c.mu.Lock()
-	temp := c.auto.temp
-	connected := c.lk != nil && c.settings.FanAI && c.curve.Enabled
+	temp := c.temps
 	c.mu.Unlock()
-	if connected && temp.CPU > 0 {
-		return temp.label()
+	if temp.CPU == 0 && temp.GPU == 0 {
+		return fmt.Sprintf("CPU %d%%", cpuLoad())
 	}
-	if connected && temp.GPU > 0 {
+	if temp.CPU == 0 {
 		return fmt.Sprintf("CPU %d%%  GPU %d°C", cpuLoad(), temp.GPU)
 	}
-	return fmt.Sprintf("CPU %d%%", cpuLoad())
+	return temp.label()
 }
 
 func (c *Controller) resetFanPolicyLocked() {

@@ -24,26 +24,14 @@ func (p panel) rect(l, t, r, b int) winRect { return winRect{p.x(l), p.y(t), p.x
 func coolColor(c uint32) uint32             { return (c >> 16) | (c & 0xff00) | (c&0xff)<<16 }
 
 var (
-	ink        = coolColor(0x0b1017)
-	surface    = coolColor(0x141c26)
-	raised     = coolColor(0x202c3a)
-	field      = coolColor(0x0f161f)
-	rule       = coolColor(0x283646)
-	textMain   = coolColor(0xeff6ff)
-	soft       = coolColor(0xa2b4c7)
-	mint       = coolColor(0x55e4cb)
-	deepMint   = coolColor(0x163c3d)
-	apricot    = coolColor(0xffb372)
-	dangerText = coolColor(0xff888c)
-	hover      = coolColor(0x2d4154)
-	penGDI     = modGdi32.NewProc("CreatePen")
-	roundGDI   = modGdi32.NewProc("RoundRect")
-	moveGDI    = modGdi32.NewProc("MoveToEx")
-	lineGDI    = modGdi32.NewProc("LineTo")
-	stockGDI   = modGdi32.NewProc("GetStockObject")
-	toWindow   = modUser32Gui.NewProc("ScreenToClient")
-	grabMouse  = modUser32Gui.NewProc("SetCapture")
-	freeMouse  = modUser32Gui.NewProc("ReleaseCapture")
+	penGDI    = modGdi32.NewProc("CreatePen")
+	roundGDI  = modGdi32.NewProc("RoundRect")
+	moveGDI   = modGdi32.NewProc("MoveToEx")
+	lineGDI   = modGdi32.NewProc("LineTo")
+	stockGDI  = modGdi32.NewProc("GetStockObject")
+	toWindow  = modUser32Gui.NewProc("ScreenToClient")
+	grabMouse = modUser32Gui.NewProc("SetCapture")
+	freeMouse = modUser32Gui.NewProc("ReleaseCapture")
 )
 var speedLabels = [4]string{"安静", "平衡", "野兽", "超能"}
 var speedHints = [4]string{"≈ 1,375", "≈ 1,975", "≈ 2,510", "≈ 3,000"}
@@ -65,6 +53,13 @@ func (p panel) box(l, t, r, b, radius int, color uint32) {
 	pSelectObject.Call(p.dc, old)
 	pDeleteObject.Call(brush)
 }
+
+// card 绘制带细边框的卡片，浅色主题下与页面背景有更清晰的层次。
+func (p panel) card(l, t, r, b, radius int) {
+	p.box(l, t, r, b, radius, rule)
+	p.box(l+1, t+1, r-1, b-1, max(1, radius-1), surface)
+}
+
 func (p panel) pen(size int, col uint32) func() {
 	pen, _, _ := penGDI.Call(0, uintptr(max(1, p.x(size)-p.viewLeft)), uintptr(col))
 	old, _, _ := pSelectObject.Call(p.dc, pen)
@@ -88,8 +83,22 @@ func (p panel) action(id, s string, l, t, r, b int, on bool) {
 	if on {
 		bg, fg = mint, ink
 		if p.hoverID == id {
-			bg = coolColor(0x81f4de)
+			bg = accentHover
 		}
+	}
+	p.box(l, t, r, b, 7, bg)
+	p.label(s, l, t, r, b, p.fBody, fg, dtCenter)
+	p.hit(id, l, t, r, b)
+}
+
+// chip 是表示开关状态的控件；选中时使用柔和的主题色，避免与主要操作按钮抢视觉。
+func (p panel) chip(id, s string, l, t, r, b int, on bool) {
+	bg, fg := raised, textMain
+	if on {
+		bg, fg = deepMint, mint
+	}
+	if p.hoverID == id {
+		bg = hover
 	}
 	p.box(l, t, r, b, 7, bg)
 	p.label(s, l, t, r, b, p.fBody, fg, dtCenter)
@@ -108,25 +117,23 @@ func (g *guiApp) paintAll(dc uintptr, w, h int32) {
 	g.hits = g.hits[:0]
 	g.fill(dc, winRect{0, 0, w, h}, ink)
 	p.box(0, 65, viewW, 66, 0, rule)
-	p.box(24, 15, 60, 51, 10, mint)
-	// Three diagonal vents form the F9 mark.
-	for i := 0; i < 3; i++ {
-		x := 31 + i*7
-		done := p.pen(3, ink)
-		p.segment(x, 41, x+7, 25)
-		done()
+	p.label("风刃 F9", 32, 7, 170, 56, g.fTitle, textMain, 0)
+	page := "home"
+	if g.curvePage {
+		page = "curve"
+	} else if g.settingsPage {
+		page = "settings"
 	}
-	p.label("风刃 F9", 72, 7, 203, 56, g.fTitle, textMain, 0)
-	for i, tab := range []string{"设备控制", "风扇曲线"} {
-		x := 229 + i*122
-		id := []string{"home", "curve"}[i]
+	for i, tab := range []string{"设备控制", "风扇曲线", "设置"} {
+		x := 170 + i*122
+		id := []string{"home", "curve", "settings"}[i]
 		fg := soft
 		if g.hoverID == id {
 			fg = textMain
 		}
-		if (i == 1) == g.curvePage {
+		if id == page {
 			fg = mint
-			p.box(x+10, 62, x+97, 65, 1, mint)
+			p.box(x+8, 14, x+99, 51, 16, deepMint)
 		}
 		if i == 1 && g.draftLoaded && (g.draft != g.ctl.GetFanCurve() || g.typing != "") {
 			tab += " *"
@@ -153,6 +160,10 @@ func (g *guiApp) paintAll(dc uintptr, w, h int32) {
 	p.action("conn", conn, 850, 16, 936, 50, false)
 	if g.curvePage {
 		p.drawEditor()
+		return
+	}
+	if g.settingsPage {
+		p.drawSettings(snap)
 		return
 	}
 	p.dashboard(snap)
@@ -191,7 +202,7 @@ func (p panel) gauge(rpm int, mode string) {
 	p.label(mode, 115, 289, 247, 321, p.fBody, mint, dtCenter)
 }
 func (p panel) dashboard(s Snapshot) {
-	p.box(24, 84, 338, 461, 14, surface)
+	p.card(24, 84, 338, 461, 14)
 	p.label("实时转速", 44, 93, 238, 127, p.fTab, textMain, 0)
 	p.label("F9  /  BLE", 217, 95, 317, 126, p.fMono, soft, dtRight)
 	gear := clamp(s.Settings.Speed, 0, 3)
@@ -208,41 +219,47 @@ func (p panel) dashboard(s Snapshot) {
 	}
 	p.gauge(rpm, label)
 	p.box(44, 343, 317, 344, 0, rule)
-	reading := p.ctl.TemperatureLabel()
-	sensors := strings.Fields(reading)
+	temps := [2]int{s.CPUTemp, s.GPUTemp}
 	for i, name := range []string{"CPU", "GPU"} {
-		t := "—"
-		for j := 0; j+1 < len(sensors); j++ {
-			if sensors[j] == name {
-				t = sensors[j+1]
-			}
-		}
 		x := 46 + i*147
 		c := mint
 		if i == 1 {
 			c = apricot
 		}
-		if strings.HasSuffix(t, "%") {
-			name += " 使用率"
+		p.label(name+" 温度", x, 355, x+131, 381, p.fBody, soft, 0)
+		if i == 0 {
+			// 使用率仍显示为小字，温度成为主读数。
+			usage := fmt.Sprintf("负载 %d%%", s.CPU)
+			if temps[i] == 0 && s.TempCanEnable {
+				usage = "需管理员"
+			}
+			p.label(usage, x+60, 355, x+131, 381, p.fSmall, soft, dtRight)
 		}
-		p.label(name, x, 358, x+131, 384, p.fBody, soft, 0)
-		p.label(t, x, 384, x+131, 433, p.fRead, c, 0)
+		if temps[i] > 0 {
+			p.label(fmt.Sprintf("%d°C", temps[i]), x, 384, x+131, 433, p.fRead, c, 0)
+		} else if i == 0 && s.TempCanEnable {
+			p.label("点击启用", x, 384, x+131, 433, p.fTab, mint, 0)
+			p.hit("cputemp", x, 384, x+131, 433)
+		} else {
+			p.label("—", x, 384, x+131, 433, p.fRead, soft, 0)
+		}
 	}
 	p.box(177, 364, 178, 430, 0, rule)
 
-	p.box(356, 84, 936, 237, 14, surface)
+	p.card(356, 84, 936, 237, 14)
 	p.label("风扇模式", 378, 96, 526, 127, p.fTab, textMain, 0)
 	source := "固定档位"
 	if !manual {
-		source = "温度控制"
-		if strings.Contains(reading, "%") && strings.Contains(reading, "°C") {
-			source = "CPU 负载 + GPU 温度"
-		} else if !strings.Contains(reading, "°C") {
+		switch {
+		case !s.Connected:
+			source = "等待连接"
+		case !s.CurveEnabled || (s.CPUTemp == 0 && s.GPUTemp == 0):
 			source = "按 CPU 负载调节"
+		case s.CPUTemp == 0:
+			source = "GPU 温度 + CPU 负载"
+		default:
+			source = "温度控制"
 		}
-	}
-	if !s.Connected {
-		source = "等待连接"
 	}
 	p.label(source, 580, 96, 914, 127, p.fBody, soft, dtRight)
 	for i := 0; i < 5; i++ {
@@ -268,7 +285,7 @@ func (p panel) dashboard(s Snapshot) {
 		p.hit(id, x, 138, x+100, 202)
 	}
 	p.label("各档转速为参考值，实际 RPM 以设备读数为准。", 378, 205, 912, 232, p.fSmall, soft, 0)
-	p.box(356, 253, 936, 461, 14, surface)
+	p.card(356, 253, 936, 461, 14)
 	p.label("灯光", 378, 265, 536, 295, p.fTab, textMain, 0)
 	for i, n := range []string{"恒亮", "呼吸", "渐变"} {
 		x := 378 + i*182
@@ -312,7 +329,7 @@ func (p panel) dashboard(s Snapshot) {
 }
 
 func (p panel) drawLog(s Snapshot) {
-	p.box(24, 478, 936, 640, 14, surface)
+	p.card(24, 478, 936, 640, 14)
 	title, button := "运行记录", "查看报文"
 	if p.showRaw {
 		title, button = "通信报文", "返回记录"
